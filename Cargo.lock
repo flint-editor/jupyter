@@ -49,7 +49,7 @@ dependencies = [
 [[package]]
 name = "flint-ext"
 version = "1.4.2"
-source = "git+https://github.com/flint-editor/extension-protocol?tag=v1.4.2#60c3127f0fdd7b87ecce8016f13979c3d50e22c9"
+source = "git+https://github.com/flint-editor/extension-protocol?tag=v1.4.2#4086436ae0ad0a3d1a4fab302cf7f295324b8bb4"
 
 [[package]]
 name = "generic-array"

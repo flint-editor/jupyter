@@ -1,0 +1,20 @@
+[package]
+name = "jupyter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Jupyter notebooks for the flint editor: reads and writes .ipynb and runs cells in Jupyter kernels."
+
+[dependencies]
+# flint-ext 1.4.2: protocol 1.1 (flint 0.18)
+flint-ext = { git = "https://github.com/flint-editor/extension-protocol", tag = "v1.4.2" }
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

@@ -1,0 +1,31 @@
+# Lint and test on the three systems flint runs on; the protocol's conformance checker on Linux.
+# tests/run.sh (headless, with a real kernel) runs locally against a flint build.
+name: ci
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+  conformance:
+    runs-on: ubuntu-latest
+    # informational: the published checker may not know every key this manifest uses
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Conformance checker
+        run: sh tests/check.sh

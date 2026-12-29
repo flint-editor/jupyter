@@ -156,8 +156,12 @@ fn saved_go_path(home: &Path) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
-/// The install line of a language, or None when flint cannot install it (Mojo).
+/// The install line of a language, or None when flint cannot install it (Mojo; any on Windows,
+/// where these sh lines do not run: install the kernel yourself there).
 pub fn install_line(key: &str, home: &Path) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
     let d = |sub: &str| sh_quote(&home.join(sub).display().to_string());
     match key {
         "deno" => Some("curl -fsSL https://deno.land/install.sh | sh".to_string()),
@@ -311,6 +315,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn install_lines() {
         let h = Path::new("/h/.flint/kernels");
         assert!(install_line("go", h).unwrap().contains("GOBIN=/h/.flint/kernels/go/bin"));

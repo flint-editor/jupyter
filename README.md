@@ -35,7 +35,8 @@ flint draws the notebook (cells, outputs, the toolbar and the keys of its notebo
 
 A kernel that is missing shows in the kernel list and the Notebook view with **Install**: flint
 opens a terminal tab with the command, and the notebook takes the kernel when it ends well. They
-go under `~/.flint/kernels`. A notebook in a language without a kernel says so when a cell is run;
+go under `~/.flint/kernels`. On Windows flint does not install kernels: install one yourself and it
+is found on your PATH or among your kernelspecs. A notebook in a language without a kernel says so when a cell is run;
 it never runs in another language. A notebook's code cells are highlighted in its kernel's
 language.
 

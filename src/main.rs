@@ -670,7 +670,7 @@ impl Ctx {
             // the kernel rows' "up 3 min" moves on by itself
             let draw = {
                 let mut side = self.side.lock().unwrap();
-                side.visible && (std::mem::take(&mut side.dirty) || beat % 100 == 0)
+                side.visible && (std::mem::take(&mut side.dirty) || beat.is_multiple_of(100))
             };
             if draw {
                 self.draw(ext, view);
@@ -1046,12 +1046,12 @@ impl Handler for App {
             _ => {}
         }
         match parse_terminal_event(ev) {
-            Some(TerminalEvent::Ended { term, code, .. }) => {
-                if self.installs.lock().unwrap().contains_key(&term) {
-                    let ctx = self.ctx(ext);
-                    let ext = ext.clone();
-                    thread::spawn(move || ctx.installed(&ext, term, code));
-                }
+            Some(TerminalEvent::Ended { term, code, .. })
+                if self.installs.lock().unwrap().contains_key(&term) =>
+            {
+                let ctx = self.ctx(ext);
+                let ext = ext.clone();
+                thread::spawn(move || ctx.installed(&ext, term, code));
             }
             Some(TerminalEvent::Closed { term }) => {
                 self.installs.lock().unwrap().remove(&term);

@@ -371,8 +371,10 @@ mod tests {
 
     #[test]
     fn the_patch_encodes() {
-        let mut side = Side::default();
-        side.cands = crate::langs::candidates();
+        let mut side = Side {
+            cands: crate::langs::candidates(),
+            ..Default::default()
+        };
         let rows = [NbRow {
             nb: 1,
             name: "a.ipynb".into(),

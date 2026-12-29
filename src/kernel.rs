@@ -25,6 +25,8 @@ pub trait Sink: Send + Sync + 'static {
     fn output(&self, nb: NbId, cell: CellId, run: RunId, op: Op, out: Option<&Output>);
     fn stream(&self, nb: NbId, cell: CellId, run: RunId, stderr: bool, text: &str);
     fn label(&self, nb: NbId, state: KernelState, label: &str);
+    /// The language the notebook's code cells are in from now on (the kernel's).
+    fn lang(&self, _nb: NbId, _lang: &str) {}
 }
 
 /// flint_ext's OutputOp without its borrow, so it can cross threads.
@@ -51,6 +53,24 @@ pub struct Candidate {
     pub problem: String,
     pub signal_interrupt: bool,
     pub env: Vec<(String, String)>,
+    /// Where the pick list shows it.
+    pub group: Group,
+    /// The pick list's name ("Python 3.12", "Rust") and what follows it (".venv", "evcxr").
+    pub name: String,
+    pub detail: String,
+    /// When it cannot start: a shell line that installs it, run in a terminal tab as the user.
+    pub install: Option<String>,
+}
+
+/// The pick list's sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    /// Python environments of the project and Pythons on PATH.
+    Project,
+    /// The languages flint knows a kernel for.
+    Language,
+    /// Any other kernelspec on this computer.
+    Other,
 }
 
 pub fn random_u64() -> u64 {
@@ -147,7 +167,7 @@ fn venv_python(dir: &Path) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-fn on_path(name: &str) -> Option<PathBuf> {
+pub fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for d in std::env::split_paths(&path) {
         let p = d.join(if cfg!(windows) {
@@ -204,7 +224,7 @@ fn probe(python: &Path) -> Option<Probe> {
 }
 
 /// The user's real home: extensions run with HOME set to their state folder.
-fn real_home() -> Option<PathBuf> {
+pub fn real_home() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         extern "C" {
@@ -304,7 +324,16 @@ pub fn discover(dir: &Path, project: Option<&Path>) -> Vec<Candidate> {
         }
         prefixes.push(pr.prefix.clone());
         out.push(Candidate {
-            label: format!("Python {} ({shown})", pr.version),
+            label: format!("Python {} \u{b7} {shown}", pr.version),
+            group: Group::Project,
+            name: format!("Python {}", pr.version),
+            detail: if pr.ipykernel {
+                shown.clone()
+            } else {
+                format!("{shown} \u{b7} no ipykernel")
+            },
+            install: (!pr.ipykernel)
+                .then(|| format!("{} -m pip install ipykernel", crate::langs::sh_quote(&py.display().to_string()))),
             argv: vec![
                 py.display().to_string(),
                 "-m".into(),
@@ -328,6 +357,7 @@ pub fn discover(dir: &Path, project: Option<&Path>) -> Vec<Candidate> {
             env: Vec::new(),
         });
     }
+    out.extend(crate::langs::candidates());
     for sd in spec_dirs(&prefixes) {
         let Ok(rd) = fs::read_dir(&sd) else { continue };
         let mut names: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -362,6 +392,19 @@ pub fn discover(dir: &Path, project: Option<&Path>) -> Vec<Candidate> {
             if out.iter().any(|c: &Candidate| c.argv == argv) {
                 continue;
             }
+            // a spec for a kernel the languages above already offer (deno, evcxr, gonb, tslab)
+            let prog = Path::new(&argv[0])
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if out.iter().any(|c: &Candidate| {
+                c.group == Group::Language
+                    && c.problem.is_empty()
+                    && (c.spec_name == name
+                        || Path::new(&c.argv[0]).file_name().map(|n| n.to_string_lossy().into_owned()) == Some(prog.clone()) && prog != "node")
+            }) {
+                continue;
+            }
             let display = spec
                 .get("display_name")
                 .and_then(|v| v.as_str())
@@ -376,16 +419,26 @@ pub fn discover(dir: &Path, project: Option<&Path>) -> Vec<Candidate> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let language = spec
+                .get("language")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            // a Mojo kernelspec fills the Mojo row of the languages
+            let mojo = language.eq_ignore_ascii_case("mojo");
+            if mojo {
+                out.retain(|c: &Candidate| !(c.group == Group::Language && c.spec_name == "mojo" && !c.problem.is_empty()));
+            }
             out.push(Candidate {
                 label: display.clone(),
+                group: if mojo { Group::Language } else { Group::Other },
+                name: display.clone(),
+                detail: kdir.display().to_string(),
+                install: None,
                 argv,
                 spec_name: name,
                 display_name: display,
-                language: spec
-                    .get("language")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                language,
                 problem: String::new(),
                 signal_interrupt: spec.get("interrupt_mode").and_then(|v| v.as_str())
                     != Some("message"),
@@ -396,21 +449,64 @@ pub fn discover(dir: &Path, project: Option<&Path>) -> Vec<Candidate> {
     out
 }
 
-/// The kernel to start without asking: the notebook's own kernelspec when it is installed (one
-/// that is not plain Python), else the first environment with ipykernel.
-pub fn default_choice(cands: &[Candidate], spec_name: Option<&str>) -> Option<Candidate> {
+/// Languages a notebook may name differently for one kernel family.
+fn same_language(a: &str, b: &str) -> bool {
+    let fam = |l: &str| match l.to_ascii_lowercase().as_str() {
+        "javascript" | "typescript" | "js" | "ts" => "js".to_string(),
+        "python3" | "ipython" => "python".to_string(),
+        other => other.to_string(),
+    };
+    fam(a) == fam(b)
+}
+
+/// The kernel to start without asking: the notebook's own kernelspec when it is here, else a
+/// kernel for the notebook's language, else (a notebook that names neither, or Python) the first
+/// Python environment with ipykernel. A notebook in another language whose kernel is missing gets
+/// that missing kernel, so the run fails saying what to install instead of running in Python.
+pub fn default_choice(
+    cands: &[Candidate],
+    spec_name: Option<&str>,
+    language: Option<&str>,
+) -> Option<Candidate> {
+    let ok = |c: &&Candidate| c.problem.is_empty();
     if let Some(name) = spec_name {
-        if let Some(c) = cands
-            .iter()
-            .find(|c| c.spec_name == name && c.spec_name != "python3" && c.problem.is_empty())
-        {
+        if let Some(c) = cands.iter().filter(ok).find(|c| c.spec_name == name) {
             return Some(c.clone());
+        }
+    }
+    if let Some(lang) = language.filter(|l| !l.is_empty()) {
+        if let Some(c) = cands.iter().filter(ok).find(|c| same_language(&c.language, lang)) {
+            return Some(c.clone());
+        }
+        if !same_language(lang, "python") {
+            if let Some(c) = cands.iter().find(|c| same_language(&c.language, lang)) {
+                return Some(c.clone());
+            }
+            return Some(Candidate {
+                label: lang.to_string(),
+                argv: vec![lang.to_string()],
+                spec_name: spec_name.unwrap_or(lang).to_string(),
+                display_name: lang.to_string(),
+                language: lang.to_string(),
+                problem: format!(
+                    "No kernel for {lang} was found on this computer. Install one (a Jupyter \
+                     kernelspec for {lang}), or pick another kernel with the kernel button."
+                ),
+                signal_interrupt: true,
+                env: Vec::new(),
+                group: Group::Other,
+                name: lang.to_string(),
+                detail: String::new(),
+                install: None,
+            });
         }
     }
     cands
         .iter()
-        .find(|c| c.problem.is_empty())
-        .or_else(|| cands.first())
+        .filter(|c| c.group == Group::Project)
+        .find(ok)
+        .or_else(|| cands.iter().find(|c| c.group == Group::Project))
+        .or_else(|| cands.iter().find(ok))
         .cloned()
 }
 

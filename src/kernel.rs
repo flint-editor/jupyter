@@ -277,6 +277,7 @@ pub fn real_home() -> Option<PathBuf> {
 }
 
 /// The home a program under `<home>/.flint/` is installed in.
+#[cfg(any(unix, test))] // (Windows keeps its own home in the environment)
 fn home_of_install(exe: &Path) -> Option<PathBuf> {
     let mut d = exe.parent();
     while let Some(cur) = d {

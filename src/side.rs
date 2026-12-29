@@ -184,7 +184,7 @@ pub struct NbRow {
 pub fn build(side: &mut Side, nbs: &[NbRow]) -> Patch {
     let mut p = Patch::new();
     if !std::mem::replace(&mut side.actions, true) {
-        p.action("new", Some("file-plus"), Where::Title, "New Notebook...");
+        p.action("new", Some("plus"), Where::Title, "New Notebook...");
         p.action("refresh", Some("refresh"), Where::Title, "Look for Kernels Again");
         p.action("interrupt", Some("stop"), Where::Node, "Interrupt the Kernel");
         p.action("restart", Some("restart"), Where::Node, "Restart the Kernel");

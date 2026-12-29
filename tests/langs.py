@@ -88,6 +88,13 @@ class Languages(real.RealKernel):
         self.assertIn('label=total desc=int  42', out)
         self.assertIn("label=name desc=str  'flint'", out)
         self.assertIn('idle', out)
+        if os.environ.get('FLINT_HAS_NB_LANG'):  # flint 0.0.5: a heading's click goes to its cell
+            self.command('nb-select 1')
+            row = next(l for l in out.splitlines() if 'label=Load' in l)
+            y = int(row.split(' y=')[1].split()[0])
+            self.command(f'click 160 {y + 10}')
+            nb = self.wait_for(lambda o: real.field(o, 0, 'sel') == '1', 10)
+            self.assertEqual(real.field(nb, 0, 'sel'), '1', nb)
 
     @unittest.skipUnless(have('deno', '/opt/homebrew/bin', HOME / '.deno/bin'), 'no deno')
     def test_typescript_in_deno(self):

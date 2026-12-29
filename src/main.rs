@@ -371,16 +371,22 @@ impl Ctx {
     /// languages, other kernelspecs), as a quick pick, or a plain list in an older flint.
     fn pick(&self, ext: &Ext, what: PickFor) {
         let (cands, current, title, hint) = match what {
-            PickFor::Kernel(nb) => (
-                kernel::discover(&self.dir_of(nb), self.project.as_deref()),
-                self.nbs
+            PickFor::Kernel(nb) => {
+                // (each lock in a statement of its own: a guard lives to its statement's end)
+                let current = self
+                    .nbs
                     .lock()
                     .unwrap()
                     .get(&nb)
-                    .and_then(|n| n.choice.as_ref().map(|c| c.argv.clone())),
-                format!("Kernel for {}", self.name_of(nb)),
-                "Pick the kernel that runs this notebook's cells",
-            ),
+                    .and_then(|n| n.choice.as_ref().map(|c| c.argv.clone()));
+                let name = self.name_of(nb);
+                (
+                    kernel::discover(&self.dir_of(nb), self.project.as_deref()),
+                    current,
+                    format!("Kernel for {name}"),
+                    "Pick the kernel that runs this notebook's cells",
+                )
+            }
             PickFor::New => {
                 let dir = self.project.clone().unwrap_or_else(|| PathBuf::from("."));
                 (
@@ -472,6 +478,24 @@ impl Ctx {
         if path.exists() {
             let _ = ext.toast(&format!("{} is already there: opening it.", path.display()));
         } else {
+            // an empty notebook that names its kernel, as Jupyter writes one
+            let nb = serde_json::json!({
+                "cells": [{"cell_type": "code", "execution_count": null,
+                           "id": format!("{:08x}", kernel::random_u64() as u32),
+                           "metadata": {}, "outputs": [], "source": []}],
+                "metadata": {"kernelspec": {"display_name": cand.display_name,
+                                            "language": cand.language, "name": cand.spec_name},
+                             "language_info": {"name": cand.language}},
+                "nbformat": 4, "nbformat_minor": 5
+            });
+            let text = serde_json::to_string_pretty(&nb).unwrap_or_default() + "\n";
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(&path, text) {
+                let _ = ext.toast(&format!("{} could not be written: {e}", path.display()));
+                return;
+            }
             self.pending.lock().unwrap().insert(path.clone(), cand);
         }
         if let Err(e) = ext.open(&path.display().to_string(), Pos::new(1, 1)) {

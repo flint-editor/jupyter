@@ -79,6 +79,51 @@ class Languages(real.RealKernel):
                      'const xs: number[] = [1, 2, 3];\nxs.reduce((a, b) => a + b) * 7', '42',
                      'Node.js \u00b7 tslab', 'TypeScript')
 
+    def test_kernel_list_has_sections_and_picks(self):
+        nb = self.sub / 'pick.ipynb'
+        nb.write_text(json.dumps(notebook('python3', 'Python 3', 'python', 'x = 1'), indent=1))
+        self.command('open ' + str(nb))
+        self.wait_for(lambda o: 'kernel=Python 3' in o, 15)
+        self.command('cmd notebook.select_kernel')
+        deadline = __import__('time').monotonic() + 30
+        while True:
+            q = self.command('print-quick')
+            if 'Kernel for pick.ipynb' in q or __import__('time').monotonic() > deadline:
+                break
+            self.command('wait 200')
+        self.assertIn('Kernel for pick.ipynb', q)
+        for want in ('Languages', 'TypeScript', 'Node.js', 'Rust', 'Go', 'Mojo'):
+            self.assertIn(want, q)
+        if have('deno', '/opt/homebrew/bin', HOME / '.deno/bin'):
+            # picking TypeScript: the cells become TypeScript and the kernel is Deno
+            self.command('type TypeScript')
+            self.command('wait 200')
+            self.command('key Return')
+            self.approve()
+            out = self.wait_for(lambda o: 'kernel=TypeScript \u00b7 Deno' in o and 'kstate=idle' in o, 60)
+            if os.environ.get('FLINT_HAS_NB_LANG'):  # flint 0.0.5: the cells take the kernel's language
+                self.assertEqual(real.field(out, 0, 'lang'), 'TypeScript')
+
+    def test_new_notebook(self):
+        self.command('cmd jupyter.new_notebook')
+        deadline = __import__('time').monotonic() + 30
+        while True:
+            q = self.command('print-quick')
+            if 'New notebook' in q or __import__('time').monotonic() > deadline:
+                break
+            self.command('wait 200')
+        self.assertIn('New notebook', q)
+        self.command('type Rust')
+        self.command('wait 200')
+        self.command('key Return')
+        self.command('wait 500')
+        name = self.sub.name + '/fresh'
+        self.command('type ' + name)
+        self.command('key Return')
+        out = self.wait_for(lambda o: 'cell=0 ' in o and 'kernel=Rust' in o, 20)
+        self.assertEqual(real.field(out, 0, 'lang'), 'Rust')
+        self.assertEqual(real.field(out, 0, 'kind'), 'code')
+
     def test_missing_kernel_says_so(self):
         nb = self.sub / 'cobol.ipynb'
         nb.write_text(json.dumps(notebook('cobol', 'COBOL', 'cobol', 'DISPLAY "HI".'), indent=1))

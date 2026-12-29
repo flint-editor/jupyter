@@ -191,9 +191,23 @@ struct Probe {
 const PROBE: &str = "import sys, json, importlib.util\nprint(json.dumps({'v': '%d.%d' % sys.version_info[:2], 'p': sys.prefix, 'k': importlib.util.find_spec('ipykernel') is not None}))";
 
 /// Runs the Python to learn its version, prefix and whether it has ipykernel (at most 10 s).
+/// It runs as the kernel will: with the user's own home, so packages pip put in the user's site
+/// (pip install --user, or pip's fallback when the Python's own folder is not writable) are seen.
+/// Not isolated (-I), which leaves the user's site out; from the root folder, so no project file
+/// is imported.
 fn probe(python: &Path) -> Option<Probe> {
-    let mut child = Command::new(python)
-        .args(["-I", "-c", PROBE])
+    probe_in(python, real_home())
+}
+
+fn probe_in(python: &Path, home: Option<PathBuf>) -> Option<Probe> {
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", PROBE]).current_dir(if cfg!(windows) { "C:\\" } else { "/" });
+    if cfg!(unix) {
+        if let Some(h) = home {
+            cmd.env("HOME", h);
+        }
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -231,6 +245,12 @@ pub fn real_home() -> Option<PathBuf> {
             fn getuid() -> u32;
         }
         let uid = unsafe { getuid() };
+        // where flint keeps this extension: <home>/.flint/extensions/... (macOS lists no user in
+        // /etc/passwd, the sandbox may not reach the directory service, and flint passes an
+        // extension neither USER nor LOGNAME)
+        if let Some(h) = std::env::current_exe().ok().as_deref().and_then(home_of_install) {
+            return Some(h);
+        }
         if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
             for line in passwd.lines() {
                 let f: Vec<&str> = line.split(':').collect();
@@ -254,6 +274,19 @@ pub fn real_home() -> Option<PathBuf> {
     {
         std::env::var_os("USERPROFILE").map(PathBuf::from)
     }
+}
+
+/// The home a program under `<home>/.flint/` is installed in.
+#[cfg(any(unix, test))] // (Windows keeps its own home in the environment)
+fn home_of_install(exe: &Path) -> Option<PathBuf> {
+    let mut d = exe.parent();
+    while let Some(cur) = d {
+        if cur.file_name().is_some_and(|n| n == ".flint") {
+            return cur.parent().filter(|h| h.parent().is_some()).map(Path::to_path_buf);
+        }
+        d = cur.parent();
+    }
+    None
 }
 
 fn spec_dirs(prefixes: &[String]) -> Vec<PathBuf> {
@@ -1303,6 +1336,35 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_is_read_from_where_the_extension_is_installed() {
+        let exe = Path::new("/Users/ann/.flint/extensions/flint-editor/jupyter/bin/jupyter-macos-arm64");
+        assert_eq!(home_of_install(exe), Some(PathBuf::from("/Users/ann")));
+        assert_eq!(home_of_install(Path::new("/tmp/exts/flint-editor/jupyter/bin/jupyter")), None);
+    }
+
+    /// ipykernel in the user's site (where pip puts it when the Python's own folder is not
+    /// writable) is found, whatever HOME the extension itself runs with.
+    #[cfg(unix)]
+    #[test]
+    fn probe_sees_the_users_site() {
+        let Some(py) = on_path("python3") else { return };
+        let home = std::env::temp_dir().join(format!("jupyter-probe-{}", std::process::id()));
+        let out = Command::new(&py)
+            .args(["-c", "import site; print(site.getusersitepackages())"])
+            .env("HOME", &home)
+            .env_remove("PYTHONUSERBASE")
+            .output()
+            .unwrap();
+        let site = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+        assert!(site.starts_with(&home), "{site:?}");
+        fs::create_dir_all(site.join("ipykernel")).unwrap();
+        fs::write(site.join("ipykernel/__init__.py"), "").unwrap();
+        let pr = probe_in(&py, Some(home.clone()));
+        let _ = fs::remove_dir_all(&home);
+        assert!(pr.unwrap().ipykernel);
+    }
 
     #[test]
     fn hmac_matches_rfc4231() {

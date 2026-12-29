@@ -977,6 +977,62 @@ impl Kernel {
         sh.replies.remove(&id)
     }
 
+    /// The text/plain of an expression the kernel evaluates silently (execute_request's
+    /// user_expressions): no count, no history, no outputs. None while a cell runs, when the
+    /// kernel does not answer within 5 seconds, or when the expression fails.
+    pub fn eval(&self, expr: &str) -> Option<String> {
+        if self.busy() {
+            return None;
+        }
+        let id = self
+            .send(
+                &self.shell,
+                "execute_request",
+                json!({
+                    "code": "", "silent": true, "store_history": false,
+                    "user_expressions": {"v": expr}, "allow_stdin": false, "stop_on_error": false,
+                }),
+            )
+            .ok()?;
+        let sh = self.shared.lock().unwrap();
+        let (mut sh, _) = self
+            .cv
+            .wait_timeout_while(sh, Duration::from_secs(5), |s| !s.replies.contains_key(&id))
+            .unwrap();
+        let reply = sh.replies.remove(&id)?;
+        reply
+            .get("user_expressions")?
+            .get("v")?
+            .get("data")?
+            .get("text/plain")?
+            .as_str()
+            .map(str::to_string)
+    }
+
+    /// The kernel button's label. A Python the extension's sandbox could not run to ask its
+    /// version is "Python 3" until its kernel says which.
+    pub fn label(&self) -> String {
+        let l = &self.cand.label;
+        let Some(rest) = l.strip_prefix("Python 3 \u{b7}") else {
+            return l.clone();
+        };
+        let v = self
+            .language_info()
+            .and_then(|i| i.get("version").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        let mut parts = v.split('.');
+        match (parts.next(), parts.next()) {
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => {
+                format!("Python {a}.{b} \u{b7}{rest}")
+            }
+            _ => l.clone(),
+        }
+    }
+
+    pub fn language(&self) -> String {
+        self.cand.language.clone()
+    }
+
     pub fn busy(&self) -> bool {
         !self.shared.lock().unwrap().runs.is_empty()
     }
@@ -1024,7 +1080,7 @@ impl Kernel {
         }
         sh.kstate = Some(st);
         drop(sh);
-        self.sink.label(self.nb, st, &self.cand.label);
+        self.sink.label(self.nb, st, &self.label());
     }
 
     fn reader(self: Arc<Self>, mut sock: Socket, chan: &'static str) {
@@ -1096,7 +1152,7 @@ impl Kernel {
             self.sink.label(
                 self.nb,
                 KernelState::Dead,
-                &format!("{} (dead)", self.cand.label),
+                &format!("{} (dead)", self.label()),
             );
             self.proc_.kill();
         }
@@ -1151,9 +1207,17 @@ impl Kernel {
                     .unwrap_or("error")
                     .to_string();
                 let count = c.get("execution_count").and_then(|v| v.as_u64());
-                if let Some(p) = self.shared.lock().unwrap().runs.get_mut(pid) {
-                    p.reply = Some((status, count));
+                let mut sh = self.shared.lock().unwrap();
+                match sh.runs.get_mut(pid) {
+                    Some(p) => p.reply = Some((status, count)),
+                    // not a cell's run: the answer to eval
+                    None => {
+                        sh.replies.insert(pid.to_string(), c.clone());
+                        self.cv.notify_all();
+                        return;
+                    }
                 }
+                drop(sh);
                 self.maybe_finish(pid);
             }
             _ => {}

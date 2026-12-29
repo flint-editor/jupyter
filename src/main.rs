@@ -5,10 +5,13 @@ mod html;
 mod ipynb;
 mod kernel;
 mod langs;
+mod side;
 mod zmtp;
 
 use kernel::{Candidate, Group, Kernel, Launcher, LocalLauncher, Op, Proc, Sink};
 use flint_ext::quick::{self, QuickEvent};
+use flint_ext::views::{RetainedEvent, ViewOpen};
+use flint_ext::View;
 use flint_ext::tasks::Reveal;
 use flint_ext::{parse_terminal_event, Program, Term, TerminalEvent, TerminalSpec};
 use flint_ext::notebook::{
@@ -24,10 +27,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-struct ExtSink(Ext);
+struct ExtSink(Ext, SideRef);
+
+type SideRef = Arc<Mutex<side::Side>>;
 
 impl Sink for ExtSink {
     fn state(&self, nb: NbId, cell: CellId, run: RunId, state: RunState, count: Option<u64>) {
+        if matches!(state, RunState::Done | RunState::Failed) {
+            // the variables may have changed
+            self.1.lock().unwrap().vars_dirty.insert(nb);
+        }
         let _ = self.0.nb_state(nb, cell, run, state, count);
     }
     fn output(&self, nb: NbId, cell: CellId, run: RunId, op: Op, out: Option<&Output>) {
@@ -43,6 +52,15 @@ impl Sink for ExtSink {
         let _ = self.0.nb_stream(nb, cell, run, stderr, text.as_bytes());
     }
     fn label(&self, nb: NbId, state: KernelState, label: &str) {
+        {
+            let mut side = self.1.lock().unwrap();
+            let since = match side.kernel.get(&nb) {
+                Some((_, old, since)) if *old == state => *since,
+                _ => std::time::Instant::now(),
+            };
+            side.kernel.insert(nb, (label.to_string(), state, since));
+            side.dirty = true;
+        }
         let _ = self.0.nb_kernel_label(nb, state, label);
     }
     fn lang(&self, nb: NbId, lang: &str) {
@@ -181,7 +199,7 @@ enum PickFor {
 /// Notebooks about to open with the kernel their maker picked, by path.
 type Pending = Arc<Mutex<HashMap<PathBuf, Candidate>>>;
 /// A kernel install running in a terminal tab: the notebook that asked and what it picked.
-type Installs = Arc<Mutex<HashMap<Term, (NbId, Candidate)>>>;
+type Installs = Arc<Mutex<HashMap<Term, (Option<NbId>, Candidate)>>>;
 
 #[derive(Clone)]
 struct Ctx {
@@ -193,6 +211,7 @@ struct Ctx {
     picks: Picks,
     installs: Installs,
     pending: Pending,
+    side: SideRef,
 }
 
 struct App {
@@ -204,9 +223,12 @@ struct App {
     sink: Option<Arc<dyn Sink>>,
     launcher: Option<Arc<dyn Launcher>>,
     exits: Arc<Mutex<HashMap<ExecId, Option<i32>>>>,
+    /// the Notebook view's thread runs
+    ticking: bool,
     picks: Picks,
     installs: Installs,
     pending: Pending,
+    side: SideRef,
 }
 
 const NO_KERNEL: &str = "No kernel was found for this notebook. For Python, make an environment in \
@@ -297,7 +319,7 @@ impl Ctx {
                 }
                 drop(nbs);
                 if !k.busy() {
-                    self.sink.label(nb, KernelState::Idle, &cand.label);
+                    self.sink.label(nb, KernelState::Idle, &k.label());
                 }
                 for (r, e) in failed {
                     self.fail_runs(
@@ -517,6 +539,12 @@ impl Ctx {
             self.restart(nb);
             return;
         }
+        self.install(ext, Some(nb), cand);
+    }
+
+    /// Installs a missing kernel in a terminal tab (for a notebook that then takes it, or from
+    /// the Notebook view), or says what is missing when flint cannot install it.
+    fn install(&self, ext: &Ext, nb: Option<NbId>, cand: Candidate) {
         let Some(line) = cand.install.clone() else {
             let _ = ext.toast(&cand.problem);
             return;
@@ -554,9 +582,14 @@ impl Ctx {
             ));
             return;
         }
-        if !self.nbs.lock().unwrap().contains_key(&nb) {
-            return;
+        {
+            let mut side = self.side.lock().unwrap();
+            side.cands_stale = true;
         }
+        let Some(nb) = nb.filter(|nb| self.nbs.lock().unwrap().contains_key(nb)) else {
+            let _ = ext.toast(&format!("The {} kernel is installed.", want.name));
+            return;
+        };
         let cands = kernel::discover(&self.dir_of(nb), self.project.as_deref());
         let found = cands.into_iter().find(|c| {
             c.problem.is_empty()
@@ -576,11 +609,189 @@ impl Ctx {
     }
 }
 
+impl Ctx {
+    fn interrupt(&self, nb: NbId) {
+        let mut nbs = self.nbs.lock().unwrap();
+        let Some(n) = nbs.get_mut(&nb) else { return };
+        match &n.kernel {
+            Ks::Ready(k) => k.interrupt(),
+            Ks::Starting => {
+                let runs = std::mem::take(&mut n.queue);
+                drop(nbs);
+                for r in runs {
+                    self.sink.state(nb, r.cell, r.run, RunState::Cancelled, None);
+                }
+            }
+            Ks::None => {}
+        }
+    }
+
+    /// The Notebook view's thread: looks for kernels when asked, asks Python kernels for their
+    /// variables after a run, and draws the view when what it shows changed.
+    fn tick(&self, ext: &Ext) {
+        let mut beat = 0u32;
+        loop {
+            thread::sleep(std::time::Duration::from_millis(300));
+            beat += 1;
+            let (stale, vars, view) = {
+                let mut side = self.side.lock().unwrap();
+                (
+                    std::mem::take(&mut side.cands_stale),
+                    std::mem::take(&mut side.vars_dirty),
+                    side.view,
+                )
+            };
+            if stale {
+                let dir = self.project.clone().unwrap_or_else(|| PathBuf::from("."));
+                let cands = side::order(kernel::discover(&dir, self.project.as_deref()));
+                let mut side = self.side.lock().unwrap();
+                side.cands = cands;
+                side.dirty = true;
+            }
+            for nb in vars {
+                let k = match self.nbs.lock().unwrap().get(&nb).map(|n| &n.kernel) {
+                    Some(Ks::Ready(k)) => k.clone(),
+                    _ => continue,
+                };
+                if !k.language().eq_ignore_ascii_case("python") {
+                    continue;
+                }
+                if k.busy() {
+                    self.side.lock().unwrap().vars_dirty.insert(nb);
+                    continue;
+                }
+                if let Some(text) = k.eval(side::PY_VARS) {
+                    let mut side = self.side.lock().unwrap();
+                    side.vars.insert(nb, side::parse_vars(&text));
+                    side.dirty = true;
+                }
+            }
+            let Some(view) = view else { continue };
+            // the kernel rows' "up 3 min" moves on by itself
+            let draw = {
+                let mut side = self.side.lock().unwrap();
+                side.visible && (std::mem::take(&mut side.dirty) || beat % 100 == 0)
+            };
+            if draw {
+                self.draw(ext, view);
+            }
+        }
+    }
+
+    fn draw(&self, ext: &Ext, view: View) {
+        // the open notebooks, each with its Markdown cells' headings
+        let mut open: Vec<(NbId, String, bool)> = self
+            .nbs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, n)| {
+                let python = match &n.kernel {
+                    Ks::Ready(k) => k.language().eq_ignore_ascii_case("python"),
+                    _ => false,
+                };
+                (
+                    *id,
+                    n.path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    python,
+                )
+            })
+            .collect();
+        open.sort();
+        let mut rows = Vec::new();
+        for (nb, name, has_vars) in open {
+            let docs: Vec<(Doc, CellId)> = {
+                let side = self.side.lock().unwrap();
+                side.cells
+                    .get(&nb)
+                    .map(|ds| {
+                        ds.iter()
+                            .filter(|d| {
+                                side.langs
+                                    .get(d)
+                                    .is_some_and(|l| l.eq_ignore_ascii_case("markdown"))
+                            })
+                            .filter_map(|d| side.ids.get(d).map(|(_, c)| (*d, *c)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut heads = Vec::new();
+            for (doc, cell) in docs {
+                if let Ok((text, _)) = ext.text(doc) {
+                    for (level, title) in side::headings(&String::from_utf8_lossy(&text)) {
+                        heads.push((cell, level, title));
+                    }
+                }
+            }
+            rows.push(side::NbRow {
+                nb,
+                name,
+                heads,
+                has_vars,
+            });
+        }
+        let patch = side::build(&mut self.side.lock().unwrap(), &rows);
+        if ext.patch(view, &patch).is_err() {
+            // drawn again whole the next time something changes
+            let mut side = self.side.lock().unwrap();
+            side.actions = false;
+            side.dirty = true;
+        }
+    }
+
+    /// The user did something in the Notebook view.
+    fn view_event(&self, ext: &Ext, ev: &RetainedEvent) {
+        let (key, id) = match ev {
+            RetainedEvent::Visible(on) => {
+                let mut side = self.side.lock().unwrap();
+                side.visible = *on;
+                side.dirty = true;
+                return;
+            }
+            RetainedEvent::Activate { id, .. } => ("", id),
+            RetainedEvent::Action { key, id, .. } => (key.as_str(), id),
+            _ => return,
+        };
+        match (key, side::target(id)) {
+            ("new", _) => self.pick(ext, PickFor::New),
+            ("refresh", _) => {
+                let mut side = self.side.lock().unwrap();
+                side.cands_stale = true;
+            }
+            ("", side::Target::Heading(nb, cell)) => {
+                // nb-reveal (flint 0.0.5): selects the cell and shows it
+                let _ = ext.request(&format!("nb-reveal {nb} {cell}"), None);
+            }
+            ("interrupt", side::Target::Notebook(nb)) => self.interrupt(nb),
+            ("restart", side::Target::Notebook(nb)) => self.restart(nb),
+            ("change", side::Target::Notebook(nb)) => self.pick(ext, PickFor::Kernel(nb)),
+            ("" | "install", side::Target::Kernel(i)) => {
+                let cand = self.side.lock().unwrap().cands.get(i).cloned();
+                match cand {
+                    Some(c) if !c.problem.is_empty() => self.install(ext, None, c),
+                    Some(c) if key.is_empty() => {
+                        let _ = ext.toast(&format!(
+                            "{} is ready: pick it with a notebook's kernel button, or make one with New Notebook.",
+                            c.label
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl App {
     fn ctx(&mut self, ext: &Ext) -> Ctx {
         let sink = self
             .sink
-            .get_or_insert_with(|| Arc::new(ExtSink(ext.clone())))
+            .get_or_insert_with(|| Arc::new(ExtSink(ext.clone(), self.side.clone())))
             .clone();
         let (exits, state) = (self.exits.clone(), self.state.clone());
         let launcher = self
@@ -602,6 +813,7 @@ impl App {
             picks: self.picks.clone(),
             installs: self.installs.clone(),
             pending: self.pending.clone(),
+            side: self.side.clone(),
         }
     }
 }
@@ -725,20 +937,33 @@ impl Handler for App {
     }
 
     fn nb_interrupt(&mut self, ext: &Ext, nb: NbId) {
-        let ctx = self.ctx(ext);
-        let mut nbs = self.nbs.lock().unwrap();
-        let Some(n) = nbs.get_mut(&nb) else { return };
-        match &n.kernel {
-            Ks::Ready(k) => k.interrupt(),
-            Ks::Starting => {
-                let runs = std::mem::take(&mut n.queue);
-                drop(nbs);
-                for r in runs {
-                    ctx.sink.state(nb, r.cell, r.run, RunState::Cancelled, None);
-                }
-            }
-            Ks::None => {}
+        self.ctx(ext).interrupt(nb);
+    }
+
+    fn view_open(&mut self, ext: &Ext, open: &ViewOpen) {
+        if open.name != "notebook" {
+            return;
         }
+        {
+            let mut side = self.side.lock().unwrap();
+            side.view = Some(open.view);
+            side.actions = false;
+            side.dirty = true;
+        }
+        if !std::mem::replace(&mut self.ticking, true) {
+            let ctx = self.ctx(ext);
+            let ext = ext.clone();
+            thread::spawn(move || ctx.tick(&ext));
+        }
+    }
+
+    fn view_event(&mut self, ext: &Ext, view: View, ev: &RetainedEvent) {
+        if self.side.lock().unwrap().view != Some(view) {
+            return;
+        }
+        let ctx = self.ctx(ext);
+        let (ext, ev) = (ext.clone(), ev.clone());
+        thread::spawn(move || ctx.view_event(&ext, &ev));
     }
 
     fn nb_restart(&mut self, ext: &Ext, nb: NbId) {
@@ -758,6 +983,12 @@ impl Handler for App {
         match name {
             "new_notebook" => {
                 thread::spawn(move || ctx.pick(&ext, PickFor::New));
+            }
+            "kernels" => {
+                let _ = ext.vshow("notebook", true);
+                if let Some(view) = ctx.side.lock().unwrap().view {
+                    let _ = ext.vreveal(view, b"K", &["expand", "select"]);
+                }
             }
             _ => {}
         }
@@ -789,6 +1020,31 @@ impl Handler for App {
     }
 
     fn event(&mut self, ext: &Ext, ev: &flint_ext::Event) {
+        let doc = || ev.fields.first().and_then(|d| d.parse::<Doc>().ok());
+        match ev.name.as_str() {
+            // a cell (or a file): its language, for the outline's Markdown cells
+            "opened" => {
+                if let (Some(d), Some(lang)) = (doc(), ev.fields.get(2)) {
+                    self.side.lock().unwrap().langs.insert(d, lang.clone());
+                }
+            }
+            "closed" => {
+                if let Some(d) = doc() {
+                    let mut side = self.side.lock().unwrap();
+                    side.langs.remove(&d);
+                    side.ids.remove(&d);
+                }
+            }
+            "changed" | "edits" => {
+                if let Some(d) = doc() {
+                    let mut side = self.side.lock().unwrap();
+                    if side.ids.contains_key(&d) {
+                        side.dirty = true;
+                    }
+                }
+            }
+            _ => {}
+        }
         match parse_terminal_event(ev) {
             Some(TerminalEvent::Ended { term, code, .. }) => {
                 if self.installs.lock().unwrap().contains_key(&term) {
@@ -808,8 +1064,9 @@ impl Handler for App {
         self.exits.lock().unwrap().insert(exec, code);
     }
 
-    fn nb_cell(&mut self, _ext: &Ext, doc: Doc, nb: NbId, _cell: CellId, _index: usize) {
+    fn nb_cell(&mut self, _ext: &Ext, doc: Doc, nb: NbId, cell: CellId, _index: usize) {
         self.cells.insert(doc, nb);
+        self.side.lock().unwrap().ids.insert(doc, (nb, cell));
     }
 
     fn nb_cells(&mut self, _ext: &Ext, nb: NbId, docs: &[Doc]) {
@@ -817,6 +1074,9 @@ impl Handler for App {
         for d in docs {
             self.cells.insert(*d, nb);
         }
+        let mut side = self.side.lock().unwrap();
+        side.cells.insert(nb, docs.to_vec());
+        side.dirty = true;
     }
 
     /// Completion in a cell, from its notebook's kernel (complete_request); none elsewhere.
@@ -862,6 +1122,13 @@ impl Handler for App {
     }
 
     fn nb_closed(&mut self, _ext: &Ext, nb: NbId) {
+        {
+            let mut side = self.side.lock().unwrap();
+            side.cells.remove(&nb);
+            side.kernel.remove(&nb);
+            side.vars.remove(&nb);
+            side.dirty = true;
+        }
         let n = self.nbs.lock().unwrap().remove(&nb);
         if let Some(Nb {
             kernel: Ks::Ready(k),
@@ -932,6 +1199,11 @@ fn main() {
         picks: Arc::new(Mutex::new(HashMap::new())),
         installs: Arc::new(Mutex::new(HashMap::new())),
         pending: Arc::new(Mutex::new(HashMap::new())),
+        side: Arc::new(Mutex::new(side::Side {
+            cands_stale: true,
+            ..Default::default()
+        })),
+        ticking: false,
     };
     if let Err(e) = flint_ext::run(
         &[
@@ -939,6 +1211,7 @@ fn main() {
             Feature::Complete,
             Feature::QuickInput,
             Feature::Terminals,
+            Feature::ViewTree,
         ],
         app,
     ) {

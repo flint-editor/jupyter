@@ -56,6 +56,39 @@ class Languages(real.RealKernel):
         self.assertIn(want, outs)
         return out
 
+    def view(self, check, timeout=30):
+        import time
+        end = time.time() + timeout
+        while True:
+            out = self.command('print-view notebook')
+            if check(out) or time.time() > end:
+                return out
+            time.sleep(0.3)
+
+    def test_sidebar_outline_variables_kernel(self):
+        nb = self.sub / 'side.ipynb'
+        doc = notebook('python3', 'Python 3', 'python', 'total = 6 * 7\nname = "flint"')
+        doc['cells'].insert(0, {'cell_type': 'markdown', 'metadata': {},
+                                'source': ['# Sales\n', 'text\n', '## Load']})
+        nb.write_text(json.dumps(doc, indent=1))
+        self.command('open ' + str(nb))
+        self.wait_for(lambda o: 'kernel=' in o, 15)
+        self.command('view-show notebook')
+        out = self.view(lambda o: 'label=Load' in o)
+        self.assertIn('label=side.ipynb', out)
+        self.assertIn('label=Outline', out)
+        self.assertIn('label=Sales', out)
+        self.assertIn('label=Load', out)
+        self.assertIn('label=Kernels', out)
+        self.command('nb-run 1')
+        self.approve()
+        self.wait_for(lambda o: real.field(o, 1, 'state') in ('done', 'failed'), 120)
+        out = self.view(lambda o: 'label=total' in o and 'idle' in o)
+        self.assertIn('label=Variables', out)
+        self.assertIn('label=total desc=int  42', out)
+        self.assertIn("label=name desc=str  'flint'", out)
+        self.assertIn('idle', out)
+
     @unittest.skipUnless(have('deno', '/opt/homebrew/bin', HOME / '.deno/bin'), 'no deno')
     def test_typescript_in_deno(self):
         self.run_one('ts', 'deno', 'Deno', 'typescript',

@@ -167,7 +167,7 @@ class RealKernel(unittest.TestCase):
         out = self.state_of(1, 'done')
         self.assertEqual(field(out, 1, 'count'), '1')
         self.assertIn('kernel=Python 3.', out)
-        self.assertIn('(.venv)', out)
+        self.assertIn('\u00b7 .venv', out)
         o = self.command('print-nb-output 1 0')
         self.assertIn('kind=stdout', o)
         self.assertIn('hello', o)
